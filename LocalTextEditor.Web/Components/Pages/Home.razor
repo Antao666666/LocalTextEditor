@@ -2,7 +2,6 @@
 @rendermode InteractiveServer
 @implements IAsyncDisposable
 
-@using System.Text.Json
 @using LocalTextEditor.Models
 @using LocalTextEditor.Services
 @inject IJSRuntime JS
@@ -47,6 +46,13 @@
 		</div>
 	}
 
+	@if (HasFile && !HasActiveFileHandle)
+	{
+		<div class="notice warning">
+			Кэш восстановлен, но доступ к файлу браузером не сохранён. Откройте файл заново для сравнения и сохранения обратно.
+		</div>
+	}
+
 	@if (ExternalChangePending)
 	{
 		<div class="notice warning">
@@ -72,8 +78,8 @@
 
 	<section class="action-panel">
 		<button @onclick="RestoreCacheAsync">Восстановить из кэша</button>
-		<button @onclick="CompareAsync" disabled="@(!HasDocument)">Сравнить с файлом</button>
-		<button @onclick="SynchronizeAsync" disabled="@(!HasDocument)">Синхронизировать</button>
+		<button @onclick="CompareAsync" disabled="@(!HasActiveFileHandle)">Сравнить с файлом</button>
+		<button @onclick="SynchronizeAsync" disabled="@(!HasActiveFileHandle)">Синхронизировать</button>
 		@if (LastCacheTime is not null)
 		{
 			<span class="cache-time">Кэш сохранён: @LastCacheTime.Value.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss")</span>
@@ -100,7 +106,6 @@
 </div>
 
 @code {
-	private const string CacheKey = "local-text-editor-cache";
 	private string FileName { get; set; } = string.Empty;
 	private string EditorText { get; set; } = string.Empty;
 	private string LastSavedText { get; set; } = string.Empty;
@@ -114,16 +119,26 @@
 	private bool CacheAvailable { get; set; }
 	private bool SynchronizationAvailable { get; set; }
 	private bool _disposed;
-	private Timer? _cacheTimer;
+	private bool _browserRendered;
+	private bool _hasActiveFileHandle;
+	private CancellationTokenSource? _cacheDebounceCts;
 	private Timer? _externalCheckTimer;
+	private readonly SemaphoreSlim _externalCheckGate = new(1, 1);
 
-	private bool HasDocument => !string.IsNullOrWhiteSpace(FileName);
-	private bool CanSave => HasDocument || !string.IsNullOrEmpty(EditorText);
+	private bool HasFile => !string.IsNullOrWhiteSpace(FileName);
+	private bool HasDocument => HasFile;
+	private bool HasActiveFileHandle => HasFile && _hasActiveFileHandle;
+	private bool CanSave => HasFile || !string.IsNullOrEmpty(EditorText);
 	private bool HasUnsavedChanges => EditorText != LastSavedText;
 	private string StatusClass => ExternalChangePending ? "danger" : HasUnsavedChanges ? "dirty" : "ready";
 
-	protected override async Task OnInitializedAsync()
+	protected override async Task OnAfterRenderAsync(bool firstRender)
 	{
+		if (!firstRender || _browserRendered)
+			return;
+
+		_browserRendered = true;
+
 		try
 		{
 			CacheData? cache = await LoadCacheAsync();
@@ -132,11 +147,19 @@
 				CacheAvailable = true;
 				CachedPath = cache.DocumentPath;
 				LastCacheTime = cache.SavedAtUtc;
+				await InvokeAsync(StateHasChanged);
 			}
 		}
-		catch (Exception ex)
+		catch (JSDisconnectedException)
+		{
+		}
+		catch (InvalidOperationException)
+		{
+		}
+		catch (JSException ex)
 		{
 			ErrorText = $"Не удалось загрузить локальный кэш: {ex.Message}";
+			await InvokeAsync(StateHasChanged);
 		}
 	}
 
@@ -148,6 +171,7 @@
 		{
 			FileData file = await JS.InvokeAsync<FileData>("localTextEditor.openFile");
 			FileName = file.Name;
+			_hasActiveFileHandle = await JS.InvokeAsync<bool>("localTextEditor.hasCurrentFileHandle");
 			EditorText = file.Text;
 			LastSavedText = file.Text;
 			LastKnownFileHash = CacheService.CalculateHash(file.Text);
@@ -156,7 +180,8 @@
 			DifferenceReport = string.Empty;
 			SynchronizationAvailable = false;
 			StatusText = "Документ открыт";
-			StartExternalCheck();
+			if (HasActiveFileHandle)
+				StartExternalCheck();
 			await SaveCacheAsync();
 		}
 		catch (JSException ex) when (ex.Message.Contains("AbortError", StringComparison.OrdinalIgnoreCase))
@@ -172,9 +197,15 @@
 	private async Task SaveAsync()
 	{
 		ClearMessage();
-		if (!HasDocument)
+		if (!HasFile)
 		{
 			await SaveNewDocumentAsync();
+			return;
+		}
+
+		if (!HasActiveFileHandle)
+		{
+			await DownloadAsync();
 			return;
 		}
 
@@ -230,6 +261,7 @@
 			}
 
 			FileName = file.Name;
+			_hasActiveFileHandle = true;
 			LastSavedText = EditorText;
 			LastKnownFileHash = CacheService.CalculateHash(EditorText);
 			await UpdateBeforeUnloadWarningAsync();
@@ -250,9 +282,25 @@
 
 	private async Task DownloadAsync()
 	{
+		if (!CanUseJavaScript)
+			return;
+
 		string name = string.IsNullOrWhiteSpace(FileName) ? "document.txt" : FileName;
-		await JS.InvokeVoidAsync("localTextEditor.downloadFile", name, EditorText);
-		StatusText = "Файл скачан";
+		try
+		{
+			await JS.InvokeVoidAsync("localTextEditor.downloadFile", name, EditorText);
+			StatusText = "Файл скачан";
+		}
+		catch (JSDisconnectedException)
+		{
+		}
+		catch (InvalidOperationException)
+		{
+		}
+		catch (JSException ex)
+		{
+			ShowError("Не удалось скачать файл", ex);
+		}
 	}
 
 	private async Task EditorChanged()
@@ -274,6 +322,7 @@
 		}
 
 		FileName = string.Empty;
+		_hasActiveFileHandle = false;
 		EditorText = string.Empty;
 		LastSavedText = string.Empty;
 		LastKnownFileHash = string.Empty;
@@ -288,6 +337,9 @@
 
 	private async Task SaveCacheAsync()
 	{
+		if (!CanUseJavaScript)
+			return;
+
 		try
 		{
 			CacheData data = new()
@@ -302,7 +354,13 @@
 			CacheAvailable = false;
 			StartCacheTimer();
 		}
-		catch (Exception ex)
+		catch (JSDisconnectedException)
+		{
+		}
+		catch (InvalidOperationException)
+		{
+		}
+		catch (JSException ex)
 		{
 			ShowError("Ошибка сохранения локального кэша", ex);
 		}
@@ -310,7 +368,21 @@
 
 	private async Task<CacheData?> LoadCacheAsync()
 	{
-		return await JS.InvokeAsync<CacheData?>("localTextEditor.loadCache");
+		if (!CanUseJavaScript)
+			return null;
+
+		try
+		{
+			return await JS.InvokeAsync<CacheData?>("localTextEditor.loadCache");
+		}
+		catch (JSDisconnectedException)
+		{
+			return null;
+		}
+		catch (InvalidOperationException)
+		{
+			return null;
+		}
 	}
 
 	private async Task RestoreCacheAsync()
@@ -327,6 +399,7 @@
 			}
 
 			FileName = cache.DocumentPath;
+			_hasActiveFileHandle = false;
 			EditorText = cache.Text;
 			LastSavedText = string.Empty;
 			LastKnownFileHash = cache.BaseFileHash;
@@ -335,7 +408,6 @@
 			CacheAvailable = false;
 			DifferenceReport = string.Empty;
 			SynchronizationAvailable = false;
-			StartExternalCheck();
 			StatusText = "Документ восстановлен из кэша";
 		}
 		catch (Exception ex)
@@ -347,9 +419,9 @@
 	private async Task CompareAsync()
 	{
 		ClearMessage();
-		if (!HasDocument)
+		if (!HasActiveFileHandle)
 		{
-			ErrorText = "Сначала откройте локальный файл.";
+			ErrorText = "Сначала откройте локальный файл в браузере.";
 			return;
 		}
 
@@ -396,13 +468,17 @@
 	private async Task WriteEditorToDiskAsync()
 	{
 		await SaveAsync();
+
+		if (!HasActiveFileHandle || LastSavedText != EditorText)
+			return;
+
 		DifferenceReport = string.Empty;
 		SynchronizationAvailable = false;
 	}
 
 	private async Task<bool> HasExternalChangeAsync()
 	{
-		if (!HasDocument || string.IsNullOrEmpty(LastKnownFileHash))
+		if (!HasActiveFileHandle || string.IsNullOrEmpty(LastKnownFileHash))
 			return false;
 
 		FileData file = await JS.InvokeAsync<FileData>("localTextEditor.readCurrentFile");
@@ -411,8 +487,32 @@
 
 	private void StartCacheTimer()
 	{
-		_cacheTimer?.Dispose();
-		_cacheTimer = new Timer(async _ => await AutoSaveCacheAsync(), null, 800, Timeout.Infinite);
+		_cacheDebounceCts?.Cancel();
+		_cacheDebounceCts?.Dispose();
+
+		CancellationTokenSource cancellation = new();
+		_cacheDebounceCts = cancellation;
+		_ = DebounceCacheAsync(cancellation.Token);
+	}
+
+	private async Task DebounceCacheAsync(CancellationToken cancellationToken)
+	{
+		try
+		{
+			await Task.Delay(800, cancellationToken);
+
+			if (!cancellationToken.IsCancellationRequested && !_disposed)
+				await InvokeAsync(AutoSaveCacheAsync);
+		}
+		catch (OperationCanceledException)
+		{
+		}
+		catch (JSDisconnectedException)
+		{
+		}
+		catch (InvalidOperationException)
+		{
+		}
 	}
 
 	private async Task AutoSaveCacheAsync()
@@ -432,21 +532,36 @@
 			LastCacheTime = DateTime.UtcNow;
 			await InvokeAsync(StateHasChanged);
 		}
+		catch (JSDisconnectedException)
+		{
+		}
+		catch (InvalidOperationException)
+		{
+		}
+		catch (JSException ex)
+		{
+			await ReportErrorAsync($"Не удалось сохранить кэш: {ex.Message}");
+		}
 		catch (Exception ex)
 		{
-			await InvokeAsync(() => ErrorText = $"Не удалось сохранить кэш: {ex.Message}");
+			await ReportErrorAsync($"Не удалось сохранить кэш: {ex.Message}");
 		}
 	}
 
 	private void StartExternalCheck()
 	{
 		StopExternalCheck();
-		_externalCheckTimer = new Timer(async _ => await CheckExternalChangeAsync(), null, 1000, 1500);
+		_externalCheckTimer = new Timer(
+			_ => _ = CheckExternalChangeAsync(),
+			null,
+			1000,
+			1500);
 	}
 
 	private async Task CheckExternalChangeAsync()
 	{
-		if (_disposed || !HasDocument || ExternalChangePending)
+		if (_disposed || !HasActiveFileHandle || ExternalChangePending ||
+			!_externalCheckGate.Wait(0))
 			return;
 
 		try
@@ -458,7 +573,44 @@
 				await InvokeAsync(StateHasChanged);
 			}
 		}
-		catch
+		catch (JSDisconnectedException)
+		{
+		}
+		catch (InvalidOperationException)
+		{
+		}
+		catch (JSException ex)
+		{
+			await ReportErrorAsync($"Не удалось проверить изменения файла: {ex.Message}");
+		}
+		catch (Exception ex)
+		{
+			await ReportErrorAsync($"Не удалось проверить изменения файла: {ex.Message}");
+		}
+		finally
+		{
+			_externalCheckGate.Release();
+		}
+	}
+
+	private async Task ReportErrorAsync(string message)
+	{
+		if (_disposed)
+			return;
+
+		try
+		{
+			await InvokeAsync(() =>
+			{
+				ErrorText = message;
+				StatusText = "Ошибка операции";
+				StateHasChanged();
+			});
+		}
+		catch (JSDisconnectedException)
+		{
+		}
+		catch (InvalidOperationException)
 		{
 		}
 	}
@@ -471,7 +623,7 @@
 
 	private async Task UpdateBeforeUnloadWarningAsync()
 	{
-		if (_disposed)
+		if (!CanUseJavaScript)
 			return;
 
 		try
@@ -480,10 +632,18 @@
 				"localTextEditor.setBeforeUnloadWarning",
 				HasUnsavedChanges);
 		}
+		catch (JSDisconnectedException)
+		{
+		}
+		catch (InvalidOperationException)
+		{
+		}
 		catch (JSException)
 		{
 		}
 	}
+
+	private bool CanUseJavaScript => _browserRendered && !_disposed;
 
 	private void ClearDifference()
 	{
@@ -506,13 +666,23 @@
 		_disposed = true;
 		try
 		{
-			await JS.InvokeVoidAsync("localTextEditor.setBeforeUnloadWarning", false);
+			if (_browserRendered)
+			{
+				await JS.InvokeVoidAsync("localTextEditor.setBeforeUnloadWarning", false);
+			}
+		}
+		catch (JSDisconnectedException)
+		{
+		}
+		catch (InvalidOperationException)
+		{
 		}
 		catch (JSException)
 		{
 		}
 
-		_cacheTimer?.Dispose();
+		_cacheDebounceCts?.Cancel();
+		_cacheDebounceCts?.Dispose();
 		StopExternalCheck();
 	}
 
